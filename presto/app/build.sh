@@ -15,6 +15,8 @@
 # saved games in the save disc. Curious mode unless
 # --efficient; the agent starts by itself ELITE_AUTOSTART frames after boot (2500). Fair mode (docs/FAIR.md)
 # only with --fair: its perception's 17 KB of RAM out of the app RAM area, which the firmware sets aside.
+# For the paired BBC plugin, invoke dual/build.sh. It supplies the machine,
+# source directory and flash offset for each child in a clean build tree.
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"; TOP="$(cd "$HERE/../.." && pwd)"
 API_DIR=${API_DIR:-$TOP/presto/api}; OUT=$HERE/build
@@ -31,15 +33,34 @@ OFF=$(sed -n 's/^#define APP_SLOT_OFFSET \(0x[0-9a-f]*\)u.*/\1/p' "$API")
 RAM_TOP=$(sed -n 's/^#define APP_RAM_TOP \(0x[0-9a-f]*\)u.*/\1/p' "$API")
 KB=$(sed -n 's/^#define APP_RAM_MAX (\([0-9]*\) \* 1024).*/\1/p' "$API")
 [ -n "$OFF" ] && [ -n "$RAM_TOP" ] && [ -n "$KB" ] || { echo "$API: no APP_SLOT_OFFSET / APP_RAM_TOP / APP_RAM_MAX"; exit 1; }
+PLAYER="$TOP/cplayer"
+LINKER="$HERE/app.ld"
+SPLASH="$TOP/presto/elite_splash.c"
+BOOT_ENTRY=elite_boot_image
+EXTRA=
+OFFSET=0
+if [ -n "${PAIR_MACHINE:-}" ]; then
+    OFFSET=${PAIR_OFFSET:?missing paired image offset}
+    EXTRA="-DELITE_DUAL_BBC=1"
+    if [ "$PAIR_MACHINE" = beeb ]; then
+        PLAYER=${PAIR_PLAYER:?missing Model B player directory}
+        LINKER="$HERE/dual/beeb.ld"
+        EXTRA="$EXTRA -DELITE_MODEL_B=1"
+        VIEWER=0
+        SPLASH=
+        BOOT_ENTRY=
+        KB=40
+    fi
+fi
 CPU="-mcpu=cortex-m33 -mthumb -march=armv8-m.main+fp+dsp -mfloat-abi=softfp"
 CFLAGS="$CPU -O2 -fwrapv -g -ffunction-sections -fdata-sections -fno-common -Wall -Wno-unused-function -fcallgraph-info=su
   -DAPP_LOADED=1 -DPLAYER_CURIOUS=$CURIOUS -DNO_FAIR=$NOFAIR -DGALAXY_PSRAM=$((1-NOFAIR)) -DAI_VIEWER=$VIEWER -DELITE_AUTOSTART=$AUTO -DELITE_VERSION=\"$VERSION\"
-  -DELITE_DISC=\"$(basename "${DISC:-}")\" -include $HERE/app_libc.h -I$TOP/cplayer -I$API_DIR"
+  -DELITE_DISC=\"$(basename "${DISC:-}")\" -include $HERE/app_libc.h -I$PLAYER -I$API_DIR $EXTRA"
 OBJS=
-for f in "$TOP"/presto/elite_presto.c $([ "$VIEWER" = 1 ] && echo "$TOP"/presto/viewer.c) "$TOP"/presto/elite_splash.c "$HERE"/app_libc.c \
-         "$TOP"/cplayer/{keyq,agent,cfly,combat,docked,drv,elite_ver,fair,flight,galaxy,pilot,ships,show,wsp_pilot,wsp_dock}.c; do
+for f in "$TOP"/presto/elite_presto.c $([ "$VIEWER" = 1 ] && echo "$TOP"/presto/viewer.c) ${SPLASH:+"$SPLASH"} "$HERE"/app_libc.c \
+         "$PLAYER"/{keyq,agent,cfly,combat,docked,drv,elite_ver,fair,flight,galaxy,pilot,ships,show,wsp_pilot,wsp_dock}.c; do
     o="$OUT/$(basename "${f%.c}").o"
-    [ "$o" -nt "$f" ] && [ -f "${o%.o}.ci" ] && [ "$o" -nt "$API" ] && [ "$o" -nt "$0" ] && [ "$(cat "$OUT/.flags" 2>/dev/null)" = "$NOFAIR$CURIOUS" ] || arm-none-eabi-gcc $CFLAGS -c "$f" -o "$o"
+    [ -z "$EXTRA" ] && [ "$o" -nt "$f" ] && [ -f "${o%.o}.ci" ] && [ "$o" -nt "$API" ] && [ "$o" -nt "$0" ] && [ "$(cat "$OUT/.flags" 2>/dev/null)" = "$NOFAIR$CURIOUS" ] || arm-none-eabi-gcc $CFLAGS -c "$f" -o "$o"
     OBJS="$OBJS $o"
 done
 echo "$NOFAIR$CURIOUS" > "$OUT/.flags"
@@ -72,8 +93,11 @@ lib() { arm-none-eabi-gcc $CPU -print-file-name=$1; }
 # linked at the top of the SRAM, as much RAM as it takes: once at the most the firmware gives (APP_RAM_MAX), to
 # see how much that is, then again ending at APP_RAM_TOP (rounded down to 64 bytes)
 link() {
-    arm-none-eabi-gcc $CPU -nostdlib -nostartfiles -T "$HERE/app.ld" -Wl,--gc-sections -Wl,-Map="$OUT/elite-agent.map" $WRAP \
-        -Wl,--defsym=APP_SLOT_XIP=$((0x10000000 + OFF)) -Wl,--defsym=APP_RAM_BASE=$(($RAM_TOP - $1)) \
+    RAM_BASE=$((RAM_TOP - $1))
+    # The Model B JIT uses SRAM. Its loader reserves 40 KiB in PSRAM.
+    if [ "${PAIR_MACHINE:-}" = beeb ]; then RAM_BASE=0x11410000; fi
+    arm-none-eabi-gcc $CPU -nostdlib -nostartfiles -T "$LINKER" -Wl,--gc-sections -Wl,-Map="$OUT/elite-agent.map" $WRAP \
+        -Wl,--defsym=APP_SLOT_XIP=$((0x10000000 + OFF + OFFSET)) -Wl,--defsym=APP_RAM_BASE=$RAM_BASE \
         -Wl,--defsym=APP_RAM_SIZE=$1 -o "$OUT/elite-agent.elf" $OBJS \
         "$(lib libm.a)" "$(lib libc.a)" -lgcc
 }
@@ -82,10 +106,10 @@ link $((KB * 1024))
 NEED=$(( ($(ram) + 63) / 64 * 64 ))
 link $NEED
 [ "$(ram)" -le "$NEED" ] || { echo "the RAM changed between the links: $(ram) > $NEED"; exit 1; }
-echo "RAM: $NEED bytes of the $((KB * 1024)) the firmware can give, at $(printf %x $(($RAM_TOP - NEED)))"
+echo "RAM: $NEED bytes of the $((KB * 1024)) the firmware can give, at $(printf %x $RAM_BASE)"
 arm-none-eabi-size -A "$OUT/elite-agent.elf" | grep -E "^\.(text|data|bss|ARM)"
 # the stack: the deepest call chain from each entry point against the stack_size its header asks for (stackcheck.py)
-STACK=$(sed -n 's/.*\.stack_size = \([0-9]*\).*/\1/p' "$TOP/presto/elite_presto.c")
-python3 "$HERE/stackcheck.py" "$OUT" "$STACK" elite_boot_image elite_init elite_frame elite_command elite_program_json || { echo "the stack: over $STACK bytes"; exit 1; }
+STACK=$(sed -n 's/.*\.stack_size = \([0-9]*\).*/\1/p' "$TOP/presto/elite_presto.c" | sort -u)
+python3 "$HERE/stackcheck.py" "$OUT" "$STACK" $BOOT_ENTRY elite_init elite_frame elite_command elite_program_json || { echo "the stack: over $STACK bytes"; exit 1; }
 arm-none-eabi-objcopy -O binary "$OUT/elite-agent.elf" "$OUT/elite-agent.elf.bin"
 python3 "$HERE/pack.py" "$OUT/elite-agent.elf.bin" "${DISC:--}" "$OUT/elite-agent.bin"
