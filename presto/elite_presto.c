@@ -2,17 +2,17 @@
 // sim/, the development build). It is an app of rp2350-bbc-micro's (its src/common/app_api.h):
 // built on its own and flashed into the app slot (presto/app/build.sh), or built into the firmware
 // with this file and cplayer/ (presto/build.sh). Once per emulated frame, between frames: the
-// player reads the Master's main RAM, then the keys it holds go into the keyboard matrix. Nothing
+// player reads the BBC's main RAM, then the keys it holds go into the keyboard matrix. Nothing
 // else of the machine is touched. Everything else it needs from the firmware (its log, the time,
 // the turbo) comes through the app_api the firmware hands its init. It runs only on the interface
-// versions and the machine it was built for (APP_API_VERSION, MACHINE_HOOK_VERSION; the Master
-// 128 with MOS 3.20).
+// versions and the machine it was built for (APP_API_VERSION, MACHINE_HOOK_VERSION; Master 128
+// with MOS 3.20 or Model B with MOS 1.20).
 //
 // An emulator from before app_api.h (an older rp2350-bbc-micro) takes it the first way, through
 // machine_hook.h's functions: the few lines at the end make the same calls from those.
 // Commands (over USB "!agent ...", or the web page's buttons through POST /api/command; "player"
 // works as well as "agent"):
-//   player                       start or stop it (it starts by itself ELITE_AUTOSTART frames after boot)
+//   player                       start or stop it (dual BBC package waits for five seconds of confirmed readiness)
 //   player start | stop
 //   player load <name>               a commander from the disc, when next docked
 //   player mode efficient|curious   how it plays: straight for Elite, or seeing the galaxy
@@ -53,16 +53,22 @@ struct app_api {
 #include "wsp_pilot.h"
 #include "wsp_dock.h"
 
+#ifdef ELITE_DUAL_BBC
+static bool ours, used_stick;   // release only controls the pilot used
+#else
 #ifndef ELITE_AUTOSTART
 #define ELITE_AUTOSTART 2500        // frames: at most this (50 s) after boot or a reset, if the game never looked ready
 #endif
-
+#endif
 static const struct app_api *s_api;
 static const struct machine_hook_io *s_hook;
 static uint32_t s_turbo_frames;     // (frames in our cruise turbo this minute)
 static player_io_t s_io;
 static bool s_on;
-static uint32_t s_boot_frames, s_us_max, s_us_sum, s_n;
+#ifndef ELITE_DUAL_BBC
+static uint32_t s_boot_frames;
+#endif
+static uint32_t s_us_max, s_us_sum, s_n;
 static uint32_t s_last_frame;
 static int s_level = PLOG_INFO;
 extern int g_curious;
@@ -140,7 +146,11 @@ static void p_log(void *ctx, int level, const char *s)
     }
     if (level <= s_level) say("%s %lu %s", TAG[level], (unsigned long) s_io.frame, s);
 }
+#ifdef ELITE_DUAL_BBC
+static void p_analogue(void *ctx, int ch, uint16_t v) { (void) ctx; if (s_hook->analogue) { s_hook->analogue(ch, v); used_stick = true; } }
+#else
 static void p_analogue(void *ctx, int ch, uint16_t v) { (void) ctx; if (s_hook->analogue) s_hook->analogue(ch, v); }
+#endif
 static void p_note(void *ctx, const char *s)
 {
     (void) ctx;
@@ -160,7 +170,11 @@ static bool game_ready(const struct machine_hook_io *io)
     if (!elite_detect((int) io->model, io->ram)) return false;
     const uint8_t *m = io->ram;
     if (!m[A_QQ12]) return false;           // (not docked: no title, no station)
+#ifdef ELITE_MODEL_B
+    if (m[A_QQ11]) return false;            // Model B starts only at the title
+#else
     if (m[A_QQ11]) return true;             // (docked, on a screen)
+#endif
     if (g_ev.title_type[0]) return m[A_TYPE] == g_ev.title_type[0] || m[A_TYPE] == g_ev.title_type[1];
     return m[A_distaway] == 200 || m[A_distaway] == 100;
 }
@@ -180,10 +194,25 @@ static void set_on(bool on)
         s_us_max = s_us_sum = s_n = 0;
     } else {
         keyq_release(key);
+#ifdef ELITE_DUAL_BBC
+        if (used_stick) {
+            s_hook->analogue(0, 0x8000);
+            s_hook->analogue(1, 0x8000);
+            used_stick = false;
+        }
+        if (ours) s_api->turbo_set(false);
+        ours = false;
+        g_load_name[0] = 0;
+#endif
     }
     say("PLAYER %s", on ? "on" : "off");
 }
 
+#ifdef ELITE_DUAL_BBC
+#include "app/dual/auto_start.h"
+#endif
+
+#ifndef ELITE_MODEL_B
 // The stack's high-water mark: core 0's stack (SCRATCH_Y, 0x20081000-0x20082000) painted below where init runs, and
 // the lowest word overwritten found once a minute, against the stack pointer at the frame's entry (the app's own use,
 // what its header's stack_size promises)
@@ -205,6 +234,7 @@ static uint32_t stack_low(void)
     return (uint32_t) p;
 }
 
+#endif
 #if !ELITE_HOOKS
 #if AI_VIEWER
 #include "viewer.h"
@@ -216,11 +246,14 @@ static bool elite_init(const struct app_api *api)
 #if !ELITE_HOOKS
     if (api->version < 1 || api->size < offsetof(struct app_api, ram) + sizeof api->ram + sizeof api->ram_size) return false;     // (no log to say it with)
 #endif
-    // (the Master only for now: the player plays the Model B's disc Elite too, cplayer/elite_ver.c,
-    // but the Model B's firmware has no RAM for an app)
     const struct machine_hook_io *io = api->io;
+#ifdef ELITE_MODEL_B
+    if (io->version != MACHINE_HOOK_VERSION || io->model != MACHINE_MODEL_BBC_B || io->mos != 120 || io->ram_size < 0x8000) {
+        say("PLAYER not started: built for hook interface %d on a Model B (MOS 1.20), this is interface %lu, model %lu, MOS %lu",
+#else
     if (io->version != MACHINE_HOOK_VERSION || io->model != MACHINE_MODEL_MASTER_128 || io->mos != 320 || io->ram_size < 0x8000) {
         say("PLAYER not started: built for hook interface %d on a Master 128 (MOS 3.20), this is interface %lu, model %lu, MOS %lu",
+#endif
             MACHINE_HOOK_VERSION, (unsigned long) io->version, (unsigned long) io->model, (unsigned long) io->mos);
         return false;
     }
@@ -231,7 +264,9 @@ static bool elite_init(const struct app_api *api)
     s_tot.magic = TOT_MAGIC;
     s_tot.boots = 1;
     s_resets_seen = io->resets;
+#ifndef ELITE_MODEL_B
     stack_paint();
+#endif
 #if GALAXY_PSRAM
     {   // (--fair: the planning tables in the PSRAM, or the SRAM doesn't hold it all)
         extern int galaxy_psram(void *(*alloc)(uint32_t));
@@ -257,14 +292,20 @@ static void hms(char *out, size_t n, uint32_t frames);
 static void elite_frame(const struct machine_hook_io *io)
 {
     if (io->resets != s_resets_seen) {
-        // the machine was reset (BREAK, a disc booted): its RAM and our idea of the game start over.
-        // Started again as at power on, ELITE_AUTOSTART frames on, Elite at its title: started at once,
-        // the player found Elite's code while the disc was still loading it, took the half-set-up game
-        // for a flight and sat in a 15-minute dock()
         s_tot.resets += io->resets - s_resets_seen;
         s_resets_seen = io->resets;
+#ifdef ELITE_DUAL_BBC
+        set_on(false);
+        elite_forget();
+        clear_candidate();
+        g_load_name[0] = 0;
+#else
         if (s_on) { set_on(false); s_boot_frames = 0; }
+#endif
     }
+#ifdef ELITE_DUAL_BBC
+    try_auto_start(io);
+#else
     // (started once Elite's ready, its code in RAM and a title screen or docked, ~12 s from boot, not a fixed 50 s, and
     // after its screen has played for 5 s on end. Another program never looks ready: it waits on)
     if (!s_on && s_boot_frames < ELITE_AUTOSTART) {
@@ -279,6 +320,7 @@ static void elite_frame(const struct machine_hook_io *io)
             memcpy(g_load_name, s_tot.name, sizeof g_load_name - 1), g_load_name[sizeof g_load_name - 1] = 0;
         }
     }
+#endif
 #if !ELITE_HOOKS && AI_VIEWER
     if (viewer_due()) {         // (tapped to: read only, and at this top level, not on the player's stack)
         char t[16];
@@ -293,14 +335,18 @@ static void elite_frame(const struct machine_hook_io *io)
     // (a reset: the frame count starts again, and the keys it held went with the old machine)
     if (io->frame < s_last_frame) keyq_reset();
     s_last_frame = io->frame;
+#ifndef ELITE_MODEL_B
     s_frame_sp = sp_now();
+#endif
     uint32_t t0 = s_api->time_us();
     player_frame();
     uint32_t us = s_api->time_us() - t0;
     // (curious: the dull cruise to the station fast-forwarded in turbo, back to real speed the moment a ship's about,
     // the station's near or we're docked; a turbo set by hand is left alone)
     {
+#ifndef ELITE_DUAL_BBC
         static bool ours;
+#endif
         bool want = player_dull_cruise() != 0;
         if (want && !ours && !s_api->turbo_get()) { s_api->turbo_set(true); ours = true; say("PLAYER turbo on (cruise)"); }
         else if (!want && ours) { s_api->turbo_set(false); ours = false; say("PLAYER turbo off"); }
@@ -333,10 +379,15 @@ static void elite_frame(const struct machine_hook_io *io)
     if (us > s_us_max) s_us_max = us;
     s_us_sum += us, s_n++;
     if (s_n == 3000) {      // every minute: how long it takes
+#ifdef ELITE_MODEL_B
+        say("PLAYER time avg %lu us max %lu us, cruise turbo %lu frames",
+            (unsigned long)(s_us_sum / s_n), (unsigned long)s_us_max, (unsigned long)s_turbo_frames);
+#else
         uint32_t lo = stack_low();
         if (s_frame_sp > lo && s_frame_sp - lo > s_stk_used) s_stk_used = s_frame_sp - lo;
         say("PLAYER time avg %lu us max %lu us, cruise turbo %lu frames, stack %lu bytes at most (of %lu; %lu free below)", (unsigned long) (s_us_sum / s_n), (unsigned long) s_us_max,
             (unsigned long) s_turbo_frames, (unsigned long) s_stk_used, (unsigned long) APP_STACK_SIZE, (unsigned long) (lo - STK_LO));
+#endif
         s_turbo_frames = 0;
         s_us_max = s_us_sum = s_n = 0;
     }
@@ -356,8 +407,24 @@ static bool elite_command(const char *cmd, char *reply, uint32_t reply_size)
     bool started = s_hook != NULL;
     if (!*a || !strcmp(a, "start") || !strcmp(a, "stop")) {
         if (!started) { snprintf(reply, reply_size, "AGENT not running here (see the boot message)"); return true; }
+#ifdef ELITE_DUAL_BBC
+        bool want = *a ? !strcmp(a, "start") : !(s_on || s_candidate);
+        if (want && !s_on) {
+            if (!ready_now(s_hook)) {
+                clear_candidate();
+                snprintf(reply, reply_size, "Start at the Elite title");
+                return true;
+            }
+            start_commander();
+        } else if (!want) {
+            s_auto_stopped = true;
+            clear_candidate();
+            set_on(false);
+        }
+#else
         set_on(*a ? !strcmp(a, "start") : !s_on);
         s_boot_frames = ELITE_AUTOSTART;       // (asked for: no autostart after this)
+#endif
         snprintf(reply, reply_size, "AGENT %s", s_on ? "on" : "off");
     } else if (!strncmp(a, "peek ", 5) && started) {    // the machine's RAM, as the player sees it: peek <hex> [n]
         unsigned long at = strtoul(a + 5, NULL, 16), n = 1;
@@ -406,7 +473,11 @@ static bool elite_command(const char *cmd, char *reply, uint32_t reply_size)
         snprintf(reply, reply_size, "AGENT name %s", s_tot.name);
     } else if (!strcmp(a, "save")) {
         save_totals();
+#ifdef ELITE_MODEL_B
+        snprintf(reply, reply_size, "Totals are session only. The game saves at dock.");
+#else
         snprintf(reply, reply_size, "AGENT totals saved");
+#endif
 #if !ELITE_HOOKS && AI_VIEWER
     } else if (!strcmp(a, "view")) {
         viewer_status(reply, (int) reply_size);
@@ -469,6 +540,12 @@ static const char *elite_program_json(void)
     char t[16], where[48] = "-", doing[24] = "-", q[200];
     double ty = 0, cr = 0;
     int in_game = s_on && g_ev.id && !title() && (is_docked() || g_in_flight);
+#ifdef ELITE_DUAL_BBC
+    if (!s_on && s_candidate)
+        snprintf(doing, sizeof doing, "Starting in %u s", (START_DELAY - s_wait + BBC_FPS - 1) / BBC_FPS);
+    else if (!s_on)
+        snprintf(doing, sizeof doing, "%s", s_auto_stopped ? "Stopped" : "Waiting for Elite");
+#endif
     if (s_on && !in_game) snprintf(doing, sizeof doing, "starting the game");
     if (in_game) {
         ty = tally(), cr = cash() / 10.0;
@@ -480,10 +557,18 @@ static const char *elite_program_json(void)
     hms(tl, sizeof tl, s_tot.life.frames);
     hms(t, sizeof t, s_tot.car.frames);
     int n = snprintf(j, sizeof j,
+#ifdef ELITE_MODEL_B
+        "{\"title\":\"Elite Agent - BBC Micro Model B - %s\",\"fields\":[[\"Commander\",\"%s\"],[\"Rank\",\"%s\"],[\"Tally\",\"%.1f\"],[\"Credits\",\"%.1f Cr\"],"
+#else
         "{\"title\":\"Elite agent: %s\",\"fields\":[[\"Commander\",\"%s\"],[\"Rank\",\"%s\"],[\"Tally\",\"%.1f\"],[\"Credits\",\"%.1f Cr\"],"
+#endif
         "[\"Where\",\"%s\"],[\"Doing\",\"%s\"],[\"Mode\",\"%s\"],[\"Career played\",\"%s\"],[\"Kills\",\"%lu\"],"
         "[\"Deaths\",\"%lu\"],[\"Escape pods\",\"%lu\"],[\"Fights\",\"%lu\"],[\"Docked\",\"%lu times\"],"
+#ifdef ELITE_MODEL_B
+        "[\"Careers since boot\",\"%lu, %s played\"],[\"All kills, deaths\",\"%lu, %lu\"],[\"Resets\",\"%lu\"],[\"Sideways RAM\",\"Standard Elite needs none. Solid Elite needs 4 x 16 KB.\"]],"
+#else
         "[\"Careers since boot\",\"%lu, %s played\"],[\"All kills, deaths\",\"%lu, %lu\"],[\"Resets\",\"%lu\"]],"
+#endif
         "\"progress\":{\"label\":\"To Elite: %.1f of 6400\",\"value\":%.1f,\"max\":6400},"
         "\"actions\":[{\"label\":\"%s\",\"cmd\":\"agent %s\",\"on\":%s},"
         "{\"label\":\"Efficient\",\"cmd\":\"agent mode efficient\",\"on\":%s},"
@@ -497,7 +582,11 @@ static const char *elite_program_json(void)
         (unsigned long) s_tot.car.fights, (unsigned long) s_tot.car.docks,
         (unsigned long) s_tot.careers, tl, (unsigned long) s_tot.life.kills, (unsigned long) s_tot.life.deaths,
         (unsigned long) s_tot.resets, ty, ty,
+#ifdef ELITE_DUAL_BBC
+        (s_on || s_candidate) ? "Stop" : "Start", (s_on || s_candidate) ? "stop" : "start", s_on ? "true" : "false",
+#else
         s_on ? "Stop" : "Start", s_on ? "stop" : "start", s_on ? "true" : "false",
+#endif
         g_curious ? "false" : "true", g_curious ? "true" : "false"
 #if !NO_FAIR
         , g_fair ? "off" : "on", g_fair ? "true" : "false"
@@ -511,9 +600,11 @@ static const char *elite_program_json(void)
     return j;
 }
 
+#ifndef ELITE_MODEL_B
 extern const struct machine_boot_image elite_splash;             // (the loading screen: presto/elite_splash.c)
 static const struct machine_boot_image *elite_boot_image(void) { return &elite_splash; }
 
+#endif
 #if !ELITE_HOOKS
 // The app's header (app_api.h): what it is, what it needs, where to call it
 #ifndef ELITE_VERSION
@@ -522,8 +613,13 @@ static const struct machine_boot_image *elite_boot_image(void) { return &elite_s
 #ifndef ELITE_DISC
 #define ELITE_DISC ""               // (the disc it carries, its name: presto/app/build.sh)
 #endif
+#ifdef ELITE_MODEL_B
+APP_HEADER(.machine = MACHINE_MODEL_BBC_B, .name = "elite-agent", .version = ELITE_VERSION, .disc = ELITE_DISC,
+           .stack_size = 3072, .init = elite_init, .frame = elite_frame,
+#else
 APP_HEADER(.machine = MACHINE_MODEL_MASTER_128, .name = "elite-agent", .version = ELITE_VERSION, .disc = ELITE_DISC,
            .stack_size = 3072, .boot_image = elite_boot_image, .init = elite_init, .frame = elite_frame,
+#endif
            .command = elite_command, .program_json = elite_program_json);
 #else
 // The first way: machine_hook.h's functions, called by the firmware it's built into

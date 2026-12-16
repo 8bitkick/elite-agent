@@ -1,0 +1,156 @@
+--- a/cplayer/agent.c
++++ b/cplayer/agent.c
+@@ -157,6 +157,7 @@
+ static int g_last_sys[4] = {-1, -1, -1, -1}, g_force_hunt;
+
+ // ---- shopping, in list order: save up for the next thing before anything after it
++static unsigned s_death_streak;
+ static struct { CO; int i, s; int32_t cash0; } c_shop;
+ static int g_had_pod, g_had_bomb;      // once owned, never fly without them again
+ PT_THREAD(shop(void)) {
+@@ -251,6 +252,10 @@
+     CO_CALL(c_fly, select_system(c_fly.dest->name));
+     CO_CALL(c_fly, show_system_data(is_seen(galaxy(), c_fly.dest->num) ? 6 : 10));
+     CO_CALL(c_fly, launch());
++    // A fixed departure can replay the same fatal encounter indefinitely.
++    // Stagger the jump only on consecutive retries, once in flight.
++    if (s_death_streak >= 2)
++        CO_CALL(c_fly, idle(20 + (int)((s_death_streak * 37u) % 81u)));
+     CO_CALL(c_fly, hyperspace(c_fly.dest));
+     if (witchspace()) {
+         CO_CALL(c_fly, leave_witchspace());
+@@ -391,7 +396,7 @@
+ // The model: from each system with a full tank, the session's mis-jumps (as witch_hop, chain_hop and way_out_at
+ // choose) and where it docks after; a system's worth, the points a minute of the next four sessions from it
+ #define FARM_K 4
+-static struct { int g, step, unreach; uint8_t n[256], exit[256], endf[256], endy[256]; uint16_t v[256]; } s_farm = {-1};
++static struct { int g, step, unreach; uint8_t n[256], exit[256], endf[256], endy[256]; uint16_t v[256]; } s_farm;
+ static int farm_ready_model(void) { return s_farm.g == galaxy() && s_farm.unreach == g_unreachable_n && s_farm.step > 256 + 1; }
+ int farm_value(const sys_t *s) { return !g_curious && s_farm.g == galaxy() && s_farm.step >= 256 ? s_farm.n[s->num] : -1; }
+ // a step of the model: 16 systems' sessions, then every way out, then the worths
+@@ -817,6 +822,7 @@
+         PT_CALL(&c_car.pt, trip());
+         if (!g_fail && (is_docked() || briefing())) {
+             PT_CALL(&c_car.pt, settle_docked());
++            if (!g_fail) s_death_streak = 0;
+             if (!g_fail) note("{\"event\": \"docked\", \"g\": %d, \"x\": %d, \"y\": %d, \"cash\": %.1f, \"tally\": %.2f}", galaxy() + 1,
+                               here_x(), here_y(), cash() / 10.0, tally());
+         }
+@@ -827,6 +833,9 @@
+
+ void player_init(player_io_t *io) {
+     IO = io;
++    s_death_streak = 0;
++    s_farm.g = -1;
++    s_recover = s_played = g_in_flight = 0;
+     elite_forget();             // (a new machine: which Elite is found again)
+     fair_reset();
+     g_sess.kind = -1;
+@@ -854,6 +863,7 @@
+         if (died) status_("Died: reloading the last save");
+         else status_("Stuck (%s): reloading the last save", g_fail);
+         note("{\"event\": \"%s\", \"why\": \"%s\", \"tally\": %.2f}", died ? "died" : "stuck", g_fail, tally());
++        if (died) ++s_death_streak;
+         s_recover = died ? 1 : 2;
+         g_fail = NULL;
+         g_gen++;                // every coroutine starts afresh
+--- a/cplayer/cfly.c
++++ b/cplayer/cfly.c
+@@ -149,7 +149,7 @@
+         C.a = a, C.b = b, g_cf_b = b;
+         C.tx = jx_for(a), C.ty = jy_for(b);
+     }
+-out:
++out: ;
+     extern int g_want_jx, g_want_jy;
+     g_want_jx = C.tx, g_want_jy = C.ty;
+     // (the keyboard's way there, as steer() does it)
+--- a/cplayer/docked.c
++++ b/cplayer/docked.c
+@@ -292,6 +292,8 @@
+         CO_CALL(c_load, settle(is_menu, 8, 8, "disc menu again"));
+         CO_CALL(c_load, press(K_6, 3, 4));
+         CO_CALL(c_load, wait_for(is_status, 10, "out of the disc menu"));
++        logf_("no confirmed change loading %s", name);
++        CO_EXIT(c_load);
+     }
+     logf_("loaded commander %s: tally %.2f cash %.1f", name, tally(), cash() / 10.0);
+     note("{\"event\": \"loaded\", \"name\": \"%s\", \"tally\": %.2f, \"cash\": %.1f}", name, tally(), cash() / 10.0);
+@@ -328,7 +330,7 @@
+ PT_THREAD(after_death(void)) {
+     CO_BEGIN(c_ad);
+     hold_none();
+-    CO_CALL(c_ad, wait_for(is_title1, 30, "title after death"));
++    if (title() != 2) CO_CALL(c_ad, wait_for(is_title1, 30, "title after death"));
+     CO_CALL(c_ad, from_title());
+     fair_reloaded();
+     CO_END(c_ad);
+--- a/cplayer/elite_ver.c
++++ b/cplayer/elite_ver.c
+@@ -150,6 +150,36 @@
+            (fnv(ram + 0x3000, 256) == 0xFC80B4CAu || fnv(ram + 0x2000, 256) == 0x3000A91Cu);
+ }
+
++// Model B Solid Elite. The screen buffers overlap the normal disc code.
++// Identify the resident video driver plus either docked or flight code.
++static int is_beeb_solid(const uint8_t *ram)
++{
++    if (fnv(ram + 0x7700, 256) != 0x75B096D4u ||
++        fnv(ram + 0x7800, 256) != 0xBF70ED3Fu) return 0;
++    uint32_t main = fnv(ram + 0x7970, 256);
++    // The title animation alternates the operand at &797C. Accept only
++    // the two observed docked pages and the known flight page.
++    return main == 0x9CD97625u || main == 0x08C7BC5Cu || main == 0x821202FBu;
++}
++static void beeb_solid(void)
++{
++    g_ev = DISC;
++    g_ev.name = "BBC Model B Solid Elite (local test)";
++    g_ev.A_NA_PC = 0x0648;
++    g_ev.A_QQ29 = 0x03AD;
++    g_ev.A_tek = 0x03AF;
++    g_ev.A_QQ8 = 0x03BF;
++    g_ev.A_QQ9 = 0x03C1;
++    g_ev.A_QQ10 = 0x03C2;
++    g_ev.A_COMC = 0x03C5;
++    g_ev.A_DAMP = 0x03C7;
++    g_ev.A_DJD = 0x03C8;
++    g_ev.A_PATG = 0x03C9;
++    g_ev.A_JSTGY = 0x03CB;
++    g_ev.A_JSTE = 0x03CC;
++    g_ev.A_JSTK = 0x03CD;
++}
++
+ int elite_detect(int model, const uint8_t *ram)
+ {
+     if (g_ev.id != EV_NONE) return g_ev.id;
+@@ -159,6 +189,7 @@
+     else if ((model == EV_MODEL_MASTER_128 || model == EV_MODEL_UNKNOWN) && is_solid(ram)) g_ev = SOLID;
+     else if ((model == EV_MODEL_MASTER_128 || model == EV_MODEL_UNKNOWN) && is_tube(ram)) g_ev = TUBE;
+     else if ((model == EV_MODEL_BBC_B || model == EV_MODEL_UNKNOWN) && is_disc(ram)) g_ev = DISC;
++    else if (model == EV_MODEL_BBC_B && is_beeb_solid(ram)) beeb_solid();
+     return g_ev.id;
+ }
+
+--- a/cplayer/flight.c
++++ b/cplayer/flight.c
+@@ -474,9 +474,9 @@
+         // cleared: get our strength back where we are (new arrivals: fight them, as above)
+         c_lw.until = deadline(100);
+         {
+-            ship_t *const sh = g_see_buf;
+             const ship_t *t[1];
+             for (;;) {
++                ship_t *const sh = g_see_buf;
+                 int n = see_ships(sh);
+                 if (threats(sh, n, 60000, t, 1) || danger_near() || full_strength() || expired(c_lw.until)) break;
+                 if (now() % 50 == 0) for (int i = 0; i < n; i++) if (ship_in_space(&sh[i]))
+@@ -502,7 +502,7 @@
+                 }
+                 CO_YIELD(c_lw);
+             }
+-            if (threats(sh, see_ships(sh), 60000, t, 1) || danger_near()) continue;
++            if (threats(g_see_buf, see_ships(g_see_buf), 60000, t, 1) || danger_near()) continue;
+         }
+         { keyset_t k = {{0}, 0}; apply_flight(&k); }       // (let go: a held flight key blocks the view keys)
+         if (!full_strength() || danger_near()) break;

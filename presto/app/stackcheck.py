@@ -24,7 +24,7 @@ POINTERS = {
     'plan_stick': ['plan_rates', 'plan_rates_f'],
     'analogue_out': [FIRMWARE], 'drv_fair_pump': [FIRMWARE], 'galaxy_psram': [FIRMWARE],      # (--fair: the stick and the keys through the machine's hooks)
     'bfs': [CONDS], 'wait_for': [CONDS], 'hold_until': [CONDS], 'settle': [CONDS],
-    'elite_frame': [FIRMWARE], 'key': [FIRMWARE], 'p_analogue': [FIRMWARE], 'say': [FIRMWARE],
+    'set_on': [FIRMWARE], 'elite_frame': [FIRMWARE], 'key': [FIRMWARE], 'p_analogue': [FIRMWARE], 'say': [FIRMWARE],
     'p_hold': [FIRMWARE], 'p_tap': [FIRMWARE], 'elite_init': [FIRMWARE], 'elite_command': [FIRMWARE],
     'viewer_init': [FIRMWARE], 'viewer_due': [FIRMWARE], 'viewer_draw': [FIRMWARE, 'view_log'], 'viewer_status': [FIRMWARE], 'viewer_set': [FIRMWARE], 'map_view': [FIRMWARE],
 }
