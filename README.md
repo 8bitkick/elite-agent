@@ -1,5 +1,10 @@
 # Elite agent
 
+For five-machine Presto firmware, see the optional [Master, Model B and Acorn A3000 plugin](presto/app/trio/README.md).
+
+For the combined **BBC Master 128 and Model B** plugin on dual-capable Presto firmware,
+see [building and installing the dual BBC package](presto/app/dual/README.md).
+
 ## ▶ [Watch it fly live in your browser](https://8bitkick.cc/elite-agent/)
 
 [![A Deadly-rank fight flown by the AI pilot model, its units lit beside the game: click to watch it live](docs/img/weight-space.gif)](https://8bitkick.cc/elite-agent/)
