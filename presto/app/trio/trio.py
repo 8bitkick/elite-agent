@@ -22,8 +22,8 @@ def check(d,m):
 check(bbc,0x103)
 arc=Path('out/arc-child.bin').read_bytes()
 check(arc,5)
-if hashlib.sha256(arc).hexdigest() != "df3d2261444ef936ebfc8da25e543927bd8713934f4b071226cb53931a41b727":
-    sys.exit("Unexpected R40.5 A3000 child")
+if hashlib.sha256(arc).hexdigest() != "3d06fab7f44268fd1cd205f90443564b05eb831f70d8cc2d90d775f1ece51a93":
+    sys.exit("Unexpected Leesti A3000 child")
 for start, end, machine in [(4096, 421888, 3), (421888, len(bbc), 1)]:
     n, = struct.unpack_from('<I', bbc, start + 60)
     if n < 152 or start + n > end:

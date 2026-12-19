@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# R40.5 Splash. Build both BBC images locally before placing the A3000 child.
+# Build both BBC images locally before placing the A3000 child.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 app="$(cd "$here/.." && pwd)"

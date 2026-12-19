@@ -69,7 +69,7 @@ struct Upgrade { unsigned row,slot,value,cost; };
 static const struct Upgrade upgrades[]={
     {68,0,5,7200}, {52,13,1,6000}, {100,8,1,15000},{132,0,13,53000}
 };
-static unsigned order,quote;
+static unsigned order,quote,upgrade_retries;
 static unsigned gear(unsigned slot){return get(0x65310+4*slot);}
 static bool plan_upgrade(unsigned cash,int here){
     if(here!=2&&here!=3)return false;
@@ -80,10 +80,17 @@ static bool plan_upgrade(unsigned cash,int here){
         if(invalid)return false;
         if(v==u->value||(!u->slot && v==13))continue;
         if(v!=(u->slot?0:here==3?5:4)||cash<u->cost+4000)return false;
-        order=i;quote=cash;selected=0;phase(UPGRADE,0);tap(4,5,55);
+        order=i;quote=cash;upgrade_retries=selected=0;phase(UPGRADE,0);tap(4,5,55);
         return true;
     }
     return false;
+}
+// Only retry refused button presses or a selection that stayed on Fuel.
+// Once a confirmation was sent the only safe action is to verify it.
+static void retry_upgrade(const char *why){
+    if(upgrade_retries>=2){stop(why);return;}
+    upgrade_retries++;
+    delay_frames=10;
 }
 static void buy_upgrade(unsigned cash){
     const struct Upgrade *u=&upgrades[order];
@@ -92,9 +99,31 @@ static void buy_upgrade(unsigned cash){
         selected=0;phase(BUY,0);tap(3,5,55);return;
     }
     if(cash!=quote){stop("Quote changed");return;}
+
+    // For the fingerprinted ADF, Equip Ship is page 3. During a redraw
+    // the highlighted row can change before the item details catch up.
+    // Check again on the final frame at the confirmation coordinates.
+    unsigned page=get(0x6b070),shown=get(0x6b074);
+    unsigned row=get(0x6b018),item=get(0x6b02c),last=get(0x6b020);
+    unsigned target=(u->row-28)/8;
+    if(invalid || page!=3 || shown!=3 || last!=(order==3?13u:12u)){
+        stop("Check equipment screen");return;
+    }
+    if(selected && (row!=target || item!=target)){
+        // A missed click leaves both fields at Fuel. Never buy another row.
+        if(!row && !item)selected=0;
+        retry_upgrade("Check equipment selection");return;
+    }
     if(!selected){
-        if(at(70,u->row)){tap(112,5,30);selected=1;}
-    }else if(at(65,164)){tap(114,5,42);selected=2;}
+        if(!at(70,u->row))return;
+        tap(112,5,30);
+        if(held==112)selected=1;
+        else retry_upgrade("Equipment input busy");
+    }else if(at(65,164)){
+        tap(114,5,42);
+        if(held==114)selected=2;
+        else retry_upgrade("Equipment input busy");
+    }
 }
 static const struct System {const char *name;int x,y;} systems[]={
     {"",0,0},{"LAVE",20,173},{"LEESTI",13,186},{"ZAONCE",33,185},
