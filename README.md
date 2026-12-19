@@ -1,5 +1,7 @@
 # Elite agent
 
+For five-machine Presto firmware, see the optional [Master, Model B and Acorn A3000 plugin](presto/app/trio/README.md).
+
 For the combined **BBC Master 128 and Model B** plugin on dual-capable Presto firmware,
 see [building and installing the dual BBC package](presto/app/dual/README.md).
 

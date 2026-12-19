@@ -29,3 +29,11 @@ jobs:
         with:
           name: elite-agent.bin
           path: presto/app/build/elite-agent.bin
+      - name: Build and verify the optional three-machine package
+        run: |
+          bash presto/app/trio/build.sh
+          python3 presto/app/trio/verify.py presto/app/build/trio/elite-agent.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: elite-agent-acorn-trio
+          path: presto/app/build/trio/elite-agent.bin
