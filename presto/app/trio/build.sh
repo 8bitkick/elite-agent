@@ -15,7 +15,7 @@ arm-none-eabi-gcc -mcpu=cortex-m33 -mthumb -Os -ffreestanding -nostdlib \
   -T "$app/app.ld" -Wl,-Map,"$b.map" -o "$b.elf"
 arm-none-eabi-objcopy -O binary "$b.elf" "$b.raw"
 python3 "$app/pack.py" "$b.raw" - "$b.bin"
-python3 "$here/trio.py" dual/elite-agent.bin
+python3 "$here/trio.py" dual/elite-agent.bin "$@"
 mkdir -p trio
 cp out/acorn-trio.bin trio/elite-agent.bin
 cp out/arc-child.{elf,map} trio/

@@ -1,8 +1,17 @@
 """Build from the known dual plugin without relinking either BBC child."""
 from pathlib import Path
 import hashlib, struct, sys, zlib
-bbc=Path(sys.argv[1]).read_bytes()
-if hashlib.sha256(bbc).hexdigest()!='e129c43a9fc657fa3813c8424ca682ad229625eb77129f14431ab2b7df7bf2a3':
+from argparse import ArgumentParser
+
+parser = ArgumentParser(description=__doc__)
+parser.add_argument("pair", type=Path)
+parser.add_argument("--source-rebuild", action="store_true",
+                    help="check ABI and CRCs for a fresh dual/build.sh output on another host")
+args = parser.parse_args()
+bbc = args.pair.read_bytes()
+if len(bbc) != 748704:
+    sys.exit("Unexpected BBC pair length")
+if not args.source_rebuild and hashlib.sha256(bbc).hexdigest()!='e129c43a9fc657fa3813c8424ca682ad229625eb77129f14431ab2b7df7bf2a3':
     sys.exit("Expected the tested bbc-auto-20261215 pair")
 def check(d,m):
     if struct.unpack_from('<4sHHI',d)!=(b'BAPP',2,152,m) or d[12:60]!=bbc[12:60]:
@@ -13,6 +22,14 @@ def check(d,m):
 check(bbc,0x103)
 arc=Path('out/arc-child.bin').read_bytes()
 check(arc,5)
+if hashlib.sha256(arc).hexdigest() != "df3d2261444ef936ebfc8da25e543927bd8713934f4b071226cb53931a41b727":
+    sys.exit("Unexpected R40.5 A3000 child")
+for start, end, machine in [(4096, 421888, 3), (421888, len(bbc), 1)]:
+    n, = struct.unpack_from('<I', bbc, start + 60)
+    if n < 152 or start + n > end:
+        sys.exit("Invalid BBC child extent")
+    check(bbc[start:start+n], machine)
+print("BBC pair SHA-256", hashlib.sha256(bbc).hexdigest())
 offset=(len(bbc)+4095)&-4096
 if offset!=0xb7000 or offset+len(arc)>0x100000:sys.exit("Unexpected slot layout")
 data=bytearray(bbc+bytes(offset-len(bbc))+arc)
